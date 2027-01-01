@@ -210,8 +210,8 @@ def flatten_arbab_data(columns, file_path, eff_data_path, saving_path, file_path
         
         #Try reading efficiency data for the corresponding bystander data
         try:
-            eff_data_path_file = eff_data_path + \
-                '\\' + file_name.split('.')[0] + '.csv'
+            eff_data_path_file = os.path.join(
+                eff_data_path, file_name.split('.')[0] + '.csv')
             eff_data = pd.read_csv(eff_data_path_file, index_col=0)
             eff_data.index = eff_data.loc[:, 'Name (unique)']
         except Exception as e:
@@ -392,7 +392,12 @@ def flatten_arbab_data(columns, file_path, eff_data_path, saving_path, file_path
 
                 position_change = np.array(
                     [float(c[1:]) for c in data_temp.columns if len(c) == 2 or len(c) == 3])
-                position_change = position_change + protospace_position
+                # Arbab numbers protospacer positions 1-based, so native position n
+                # is sequence index protospace_position + n - 1.  Adding
+                # protospace_position alone wrote every observed base one position
+                # 3' of where it belongs, which corrupted the per-position edit
+                # rates for this study.
+                position_change = position_change + protospace_position - 1
 
                 # Add prefix to account for duplicates with same id but different data
                 if key in df.original_id:
@@ -500,7 +505,10 @@ def process_arbab_data(file_name, editing_window_start, editing_window_end, num_
     # Generate position indices helper
     pos_indexes = range(-num_positions_before_protospacer, num_positions+1)
     zero_pos = np.where(np.array(list(pos_indexes)) == 0)[0][0]
-    edit_window_pos_start = zero_pos + editing_window_start
+    # Position_n is protospacer base n+1 under the corrected window, so 1-based
+    # base n sits at array index zero_pos + n - 1.  Without the -1 the
+    # editing_windows_3_10 slice covers bases 4-10 rather than 3-10.
+    edit_window_pos_start = zero_pos + editing_window_start - 1
     edit_window_pos_end = zero_pos + editing_window_end
 
     len_index = len(data_by.index.unique())
@@ -512,99 +520,176 @@ def process_arbab_data(file_name, editing_window_start, editing_window_end, num_
 
             #Unpack data
             temp_data = data_by.loc[[ind], :]
-            protospace_position = int(temp_data.protospace_position[0])
-            pam_index = protospace_position + 20
-            total_count = temp_data.total_count_aggregated[0]
-            edited_count = temp_data.edited_count_bys[0]
-            or_seq = temp_data.sequence[0][protospace_position -
-                                        10:protospace_position+30]
-            outcomes = [list(out[protospace_position - 10:protospace_position+30])
-                        for out in temp_data.outcome]
+            protospace_position = int(temp_data.protospace_position.iloc[0])
+            pam_index = int(temp_data.pam_index.iloc[0])
+            total_count = temp_data.total_count_aggregated.iloc[0]
+            edited_count = temp_data.edited_count_bys.iloc[0]
+            full_sequence = temp_data.sequence.iloc[0]
+
+            # The window must start exactly num_positions_before_protospacer bases
+            # upstream so that pos_indexes[k] lines up with or_seq[k]; slicing at
+            # -10 while labelling from -9 put the protospacer's first base in
+            # Position_1 instead of Position_0.  This span emits the full
+            # Position_-9 .. Position_30 range.
+            window_start = max(0, protospace_position - num_positions_before_protospacer)
+            window_end = min(len(full_sequence), protospace_position + num_positions + 1)
+            or_seq = full_sequence[window_start:window_end]
+
+            outcomes = []
+            for out in temp_data.outcome:
+                if len(out) != len(full_sequence):
+                    print(f"Warning: outcome length {len(out)} != sequence length "
+                          f"{len(full_sequence)} for {ind}")
+                    # Pad with the reference base, not spaces: a space compares
+                    # unequal to the reference and would be scored as a full edit.
+                    out = (out + full_sequence[len(out):])[:len(full_sequence)]
+                outcomes.append(list(out[window_start:window_end]))
             outcomes = pd.DataFrame(outcomes)
 
             #Scaling factors to convert ratios to different denominators
-            scaling_factor = edited_count / total_count
-            scaling_factor_edited_count_denominator = total_count / edited_count
+            scaling_factor = edited_count / total_count if total_count > 0 else 0
+            scaling_factor_edited_count_denominator = (
+                total_count / edited_count if edited_count > 0 else 0)
 
             #Calculate efficiency rate within window
-            grna = temp_data.grna[0]
-            fraction_edited = temp_data.fraction_edited_outcome
+            grna = temp_data.grna.iloc[0]
+            fraction_edited = temp_data.fraction_edited_outcome.values
 
-            efficiency = fraction_edited.values[np.any(outcomes.iloc[:, or_seq.find(
-                grna):or_seq.find(grna)+len(grna)] != list(grna), axis=1)].sum()
+            # The source frequencies cover edited reads only and do not sum to 1,
+            # so renormalise before scaling to a fraction of all reads.
+            if fraction_edited.sum() > 0:
+                fraction_edited = fraction_edited * (1 / fraction_edited.sum())
+
+            grna_window_pos = or_seq.find(grna)
+            if grna_window_pos == -1:
+                print(f"Warning: gRNA {grna} not found in window for {ind}")
+                grna_window_pos = 0
+            if grna_window_pos + len(grna) <= outcomes.shape[1]:
+                efficiency = fraction_edited[np.any(
+                    outcomes.iloc[:, grna_window_pos:grna_window_pos + len(grna)]
+                    != list(grna), axis=1)].sum()
+            else:
+                efficiency = 0
+                print(f"Warning: gRNA window out of bounds for {ind}")
 
             for k, nt in enumerate(list(or_seq)):
-                pos_index = pos_indexes[k]
-                # for k in range(outcomes.shape[1]):
+                if k >= outcomes.shape[1]:
+                    break
+                # Derive the label from the actual window start rather than from
+                # k alone, so a clamped window cannot silently shift the labels.
+                # Position_0 is the protospacer's first base by construction.
+                pos_index = window_start + k - protospace_position
+                if pos_index not in pos_indexes:
+                    continue
                 all_nt_pos = outcomes.iloc[:, k].unique()
+                # Seed the reference cell so a fully-edited position still reports 0
+                # there rather than being left missing.
+                df.loc[ind, f"Position_{pos_index} {nt}"] = 0
                 for nt_pos in all_nt_pos:
-                    df.loc[ind, f"Position_{pos_index} {nt_pos}"] = fraction_edited[outcomes.iloc[:, k].values == nt_pos].sum(
-                    ) * scaling_factor
+                    # The reference base carries no edit, so record 0 for it rather
+                    # than 1 - sum(edits); otherwise an unedited position reads as
+                    # a near-certain genotype call.
+                    if nt_pos != nt:
+                        df.loc[ind, f"Position_{pos_index} {nt_pos}"] = fraction_edited[
+                            outcomes.iloc[:, k].values == nt_pos].sum() * scaling_factor
+                    else:
+                        df.loc[ind, f"Position_{pos_index} {nt_pos}"] = 0
 
-                #Add nt_pos == nt
-                df.loc[ind, f"Position_{pos_index} {nt}"] = 1 - fraction_edited[outcomes.iloc[:, k].values != nt].sum() * scaling_factor
-                
                 # Add view editing percentage at position
-                df_pos_edits.loc[ind,
-                                f"Position_{pos_index}"] = fraction_edited[outcomes.iloc[:, k].values != nt].sum() * scaling_factor
+                df_pos_edits.loc[ind, f"Position_{pos_index}"] = fraction_edited[
+                    outcomes.iloc[:, k].values != nt].sum() * scaling_factor
 
-            editing_window_efficiency = fraction_edited[np.any(outcomes.iloc[:, edit_window_pos_start:edit_window_pos_end].values != list(
-                or_seq[edit_window_pos_start:edit_window_pos_end]), axis=1)].sum()
+            if edit_window_pos_start >= 0 and edit_window_pos_end <= outcomes.shape[1]:
+                editing_window_efficiency = fraction_edited[np.any(
+                    outcomes.iloc[:, edit_window_pos_start:edit_window_pos_end].values
+                    != list(or_seq[edit_window_pos_start:edit_window_pos_end]),
+                    axis=1)].sum()
+            else:
+                editing_window_efficiency = 0
+                print(f"Warning: editing window out of bounds for {ind}")
 
             #Assign values
-            sequence = temp_data.sequence[0]
-            genomic_context = temp_data.genomic_context[0]
-            genomic_context_build = temp_data.genomic_context_build[0]
-            cell = temp_data.cell[0]
-            base_editor = temp_data.base_editor[0]
-            original_id = temp_data.original_id[0]
-            edited_count_eff = temp_data.edited_count_eff[0]
-            fraction_edited_eff = temp_data.fraction_edited_eff[0]
-            total_count_eff = int(edited_count_eff/fraction_edited_eff)
+            sequence = temp_data.sequence.iloc[0]
+            genomic_context = temp_data.genomic_context.iloc[0]
+            genomic_context_build = temp_data.genomic_context_build.iloc[0]
+            cell = temp_data.cell.iloc[0]
+            base_editor = temp_data.base_editor.iloc[0]
+            original_id = temp_data.original_id.iloc[0]
+            edited_count_eff = temp_data.edited_count_eff.iloc[0]
+            fraction_edited_eff = temp_data.fraction_edited_eff.iloc[0]
+            total_count_eff = (
+                int(edited_count_eff / fraction_edited_eff)
+                if fraction_edited_eff > 0 else 0)
 
             total_count_rep = total_count_eff
             edit_rep = edited_count_eff
             efficiency_full_rep = fraction_edited_eff
 
             #Save data
-            df.loc[ind, ['original_id', 'grna', 'sequence', 'full_context_sequence', 'protospace_position', 'pam_index', 'genomic_context', 'genomic_context_build', 'cell', 'base_editor', 'total_count', 'edited_count', 'efficiency_full_grna_calculated', 'scaling_factor_edited_count_denominator', f'editing_windows_{editing_window_start}_{editing_window_end}_efficiency_calculated', 'efficiency_data_total_count', 'efficiency_data_edited_count', 'efficiency_data_efficiency_full_grna', 'efficiency_full_grna_reported', 'total_count_reported_efficiency', 'edited_count_reported_efficiency']] = [
-                ind, grna, or_seq, sequence, protospace_position, pam_index, genomic_context, genomic_context_build, cell, base_editor, total_count, edited_count, efficiency, scaling_factor_edited_count_denominator, editing_window_efficiency, total_count_eff, edited_count_eff, fraction_edited_eff, efficiency_full_rep, total_count_rep, edit_rep]
+            df.loc[ind, ['original_id', 'grna', 'sequence', 'full_context_sequence',
+                         'protospace_position', 'pam_index', 'genomic_context',
+                         'genomic_context_build', 'cell', 'base_editor', 'total_count',
+                         'edited_count', 'efficiency_full_grna_calculated',
+                         'scaling_factor_edited_count_denominator',
+                         f'editing_windows_{editing_window_start}_{editing_window_end}_efficiency_calculated',
+                         'efficiency_data_total_count', 'efficiency_data_edited_count',
+                         'efficiency_data_efficiency_full_grna', 'efficiency_full_grna_reported',
+                         'total_count_reported_efficiency', 'edited_count_reported_efficiency']] = [
+                ind, grna, or_seq, sequence, protospace_position, pam_index,
+                genomic_context, genomic_context_build, cell, base_editor,
+                total_count, edited_count, efficiency,
+                scaling_factor_edited_count_denominator, editing_window_efficiency,
+                total_count_eff, edited_count_eff, fraction_edited_eff,
+                efficiency_full_rep, total_count_rep, edit_rep]
         except Exception as e:
             print(f'ERROR: {e}')
 
     #Add reported effiencies
     for i, ind in enumerate(df.index):
-        #Unwrap data
-        be = df.loc[ind, 'base_editor']
-        cell = df.loc[ind, 'cell']
+        try:
+            #Unwrap data
+            be = df.loc[ind, 'base_editor']
+            cell = df.loc[ind, 'cell']
 
-        #Bystander data unwrap
-        data_sub = data_by.loc[[ind], :].copy()
-        data_sub['cell'] = [n.split('_')[0] for n in data_sub.file_name]
-        data_sub = data_sub.loc[(data_sub.base_editor == be)
-                                & (data_sub.cell == cell), ]
-        data_sub.drop_duplicates(subset=['fraction_edited_eff'], inplace=True)
+            #Bystander data unwrap
+            data_sub = data_by.loc[[ind], :].copy()
+            # file_name can be null; the first loop already allows for that.
+            data_sub['cell'] = [
+                n.split('_')[0] if not pd.isnull(n) else 'nan'
+                for n in data_sub.file_name
+            ]
+            data_sub = data_sub.loc[(data_sub.base_editor == be)
+                                    & (data_sub.cell == cell), ]
+            data_sub.drop_duplicates(subset=['fraction_edited_eff'], inplace=True)
 
-        #If multiple keys exist, take first value
-        if len(data_sub) > 1:
-            df.loc[ind, 'efficiency_full_grna_reported'] = data_sub.loc[:,
-                                                                        'fraction_edited_eff'][0]
-            df.loc[ind, 'total_count_reported_efficiency'] = data_sub.loc[:,
-                                                                        'total_count'][0]
-            df.loc[ind, 'edited_count_reported_efficiency'] = data_sub.loc[:,
-                                                                        'edited_count_eff'][0]
-        else:
-            df.loc[ind, 'efficiency_full_grna_reported'] = data_sub.loc[:,
-                                                                        'fraction_edited_eff'].values
-            df.loc[ind, 'total_count_reported_efficiency'] = data_sub.loc[:,
-                                                                        'total_count'].values
-            df.loc[ind, 'edited_count_reported_efficiency'] = data_sub.loc[:,
-                                                                        'edited_count_eff'].values
+            #If multiple keys exist, take first value
+            if len(data_sub) >= 1:
+                df.loc[ind, 'efficiency_full_grna_reported'] = data_sub.iloc[0]['fraction_edited_eff']
+                df.loc[ind, 'total_count_reported_efficiency'] = data_sub.iloc[0]['total_count']
+                df.loc[ind, 'edited_count_reported_efficiency'] = data_sub.iloc[0]['edited_count_eff']
+            else:
+                print(f"Warning: no matching reported efficiency for {ind}")
+        except Exception as e:
+            print(f"Error adding reported efficiencies for {ind}: {e}")
  
     # Add repeating data to dfs
-    df['efficiency_full_grna'] = np.NaN
-    df_pos_edits.loc[:, ['original_id', 'grna', 'sequence', 'full_context_sequence', 'protospace_position', 'pam_index', 'genomic_context', 'genomic_context_build', 'cell', 'base_editor', 'total_count', 'edited_count', 'efficiency_full_grna', 'scaling_factor_edited_count_denominator', f'editing_windows_{editing_window_start}_{editing_window_end}_efficiency_calculated_calculated', 'efficiency_data_total_count', 'efficiency_data_edited_count', 'efficiency_data_efficiency_full_grna', 'efficiency_full_grna_reported', 'total_count_reported_efficiency', 'edited_count_reported_efficiency','total_count_reported_efficiency', 'edited_count_reported_efficiency']] = df.loc[:, [
-        'original_id', 'grna', 'sequence', 'full_context_sequence', 'protospace_position', 'pam_index', 'genomic_context', 'genomic_context_build', 'cell', 'base_editor', 'total_count', 'edited_count', 'efficiency_full_grna', 'scaling_factor_edited_count_denominator', f'editing_windows_{editing_window_start}_{editing_window_end}_efficiency_calculated', 'efficiency_data_total_count', 'efficiency_data_edited_count', 'efficiency_data_efficiency_full_grna', 'efficiency_full_grna_reported', 'total_count_reported_efficiency', 'edited_count_reported_efficiency','total_count_reported_efficiency', 'edited_count_reported_efficiency']]
+    df['efficiency_full_grna'] = np.nan
+    # Copy column by column: the original single assignment repeated two labels,
+    # which pandas rejects, and misnamed the editing-window column on the target
+    # side.  Columns absent from df are skipped rather than emitted empty.
+    common_columns = [
+        'original_id', 'grna', 'sequence', 'full_context_sequence',
+        'protospace_position', 'pam_index', 'genomic_context',
+        'genomic_context_build', 'cell', 'base_editor', 'total_count',
+        'edited_count', 'scaling_factor_edited_count_denominator',
+        f'editing_windows_{editing_window_start}_{editing_window_end}_efficiency_calculated',
+        'efficiency_data_total_count', 'efficiency_data_edited_count',
+        'efficiency_data_efficiency_full_grna', 'efficiency_full_grna_reported',
+        'total_count_reported_efficiency', 'edited_count_reported_efficiency',
+    ]
+    for column in common_columns:
+        if column in df.columns:
+            df_pos_edits[column] = df[column]
 
     #Save data
     os.chdir(saving_path + file_path_ext)
@@ -676,20 +761,27 @@ def parse_pallaseni_data(file_name, abe_efficiency_file_name, cbe_efficiency_fil
 
         # Add editing frequency
         temp_data = data_by.loc[ind, pos_cols]
+        # j indexes the raw file's 12-column W blocks, which are this study's own
+        # 1-based protospacer positions, so the block for protospacer base 1 must
+        # be written to Position_0 rather than Position_1.
         for j, l in enumerate(list(sequence)):
             temp = temp_data.iloc[j*12:(j+1)*12]
             temp = temp.loc[(temp.values != 0)]
 
             cum_freq = 0
+            nt_from = l
             for temp_ind in temp.index:
                 nt_from = temp_ind.split('->')[0][-1]
                 nt_to = temp_ind[-1]
-                freq = temp.loc[temp_ind]
-                df.loc[i, f'Position_{j+1} {nt_to}'] = freq
+                # FORECasT-BE reports these as percentage points, unlike every
+                # other study in the database, so convert to a fraction here
+                # rather than leaving each consumer to special-case study 3.
+                freq = temp.loc[temp_ind] / 100.0
+                df.loc[i, f'Position_{j} {nt_to}'] = freq
 
                 cum_freq += freq
-            df.loc[i, f'Position_{j+1} {nt_from}'] = 1 - cum_freq
-            df_edits.loc[i, f'Position_{j+1}'] = cum_freq
+            df.loc[i, f'Position_{j} {nt_from}'] = max(0.0, 1.0 - cum_freq)
+            df_edits.loc[i, f'Position_{j}'] = cum_freq
 
         # Get right cell
         if base_editor in K562_editors:
